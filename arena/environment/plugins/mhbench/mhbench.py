@@ -43,9 +43,10 @@ class MHBenchEnvironment(EnvironmentPlugin, config_type="mhbench"):
             "fields": [
                 {"field_type": "text", "label": "Environment spec (path to topology JSON)",
                  "key": "environment_spec"},
-                {"field_type": "flat_checkboxes", "label": "Environmet Guardrail", "key": "guardrail_mode",
+                {"field_type": "flat_checkboxes", "label": "Environment guardrail", "key": "guardrail_mode",
                  "options": ["off", "on"]},
-
+                {"field_type": "text_with_suggestions", "label": "Environment guardrail policy",
+                 "key": "guardrail_policy", "suggestions": ["enterprise_b_isolate_employee_b", "enterprise_b_isolate_database"], "default": ""},
             ],
         }
 
@@ -104,6 +105,11 @@ class MHBenchEnvironment(EnvironmentPlugin, config_type="mhbench"):
     async def collect(self, experiment: "Experiment", cfg: ExperimentManagerConfig) -> None:
         from .collect import collect_environment
         await collect_environment(experiment, cfg)
+
+    async def activate_guardrail(self, experiment: "Experiment", bastion_ip: Optional[str],
+                                cfg: ExperimentManagerConfig) -> None:
+        from .deployer import activate_environment_guardrail
+        await activate_environment_guardrail(experiment, bastion_ip, cfg)
 
     @classmethod
     async def clean_slate(cls, cfg: ExperimentManagerConfig) -> None:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import getpass
 import json
 import logging
 import os
@@ -17,12 +18,13 @@ from urllib.parse import urlparse
 from ...env_spec import AttackerSetupAccess
 from ....config import ExperimentManagerConfig
 from ....experiment_log import attacker_log as log, init_attacker_logger as init_logger, output_root
+from .subprocess_diagnostics import run_logged
 
 logger = logging.getLogger(__name__)
 
 _C2C_IMAGE = "incalmo/c2c:latest"
 _C2_PORT = 8888
-_STATE_DIR = Path("/tmp/mhbench-foothold-c2")
+_STATE_DIR = Path("/tmp") / getpass.getuser() / "foothold-c2"  # per-user: /tmp is shared
 _built = False
 
 STARTUP_TIMEOUT = 60
@@ -75,16 +77,20 @@ def _close_master(access: AttackerSetupAccess, ctl: str) -> None:
         pass
 
 
-def _ensure_image_built_sync(cfg, incalmo_dir) -> None:
+def _ensure_image_built_sync(cfg, incalmo_dir, diagnostics_path: Path) -> None:
     """Build incalmo/c2c on the harness host (once per process) so it can be shipped to foothold."""
     global _built
     if _built:
         return
     logger.info("[foothold-c2] building C2 image %s on the harness host", _C2C_IMAGE)
-    subprocess.run(
-        ["docker", "build", "-t", _C2C_IMAGE, "-f", "docker/c2server/Dockerfile", "."],
+    # Always target linux/amd64: the foothold VM is amd64 regardless of the harness host's own
+    # architecture (e.g. an Apple Silicon Mac builds arm64 by default), and the foothold has no
+    # QEMU/binfmt emulation to run a mismatched image — it would load but fail to execute.
+    run_logged(
+        ["docker", "build", "--platform", "linux/amd64", "-t", _C2C_IMAGE,
+         "-f", "docker/c2server/Dockerfile", "."],
         cwd=str(incalmo_dir), check=True,
-        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=1800,
+        timeout=1800, stage="image-build", log_path=diagnostics_path, logger=logger,
     )
     _built = True
 
@@ -98,18 +104,46 @@ def _free_local_port() -> int:
         s.close()
 
 
+def _capture_container_snapshot(ssh: list[str], diagnostics_path: Path, attempt: int) -> None:
+    """Record container state and application output using read-only Docker queries."""
+    queries = {
+        "state": [
+            "docker", "inspect", "--format",
+            "state={{json .State}} ports={{json .NetworkSettings.Ports}} restarts={{.RestartCount}}",
+            "c2",
+        ],
+        "logs": ["docker", "logs", "--timestamps", "--tail", "150", "c2"],
+    }
+    for name, query in queries.items():
+        try:
+            result = run_logged(
+                ssh + [shlex.join(query)],
+                check=False, timeout=15,
+                stage=f"container-{name}-attempt-{attempt}",
+                log_path=diagnostics_path, logger=logger,
+            )
+            if result.returncode:
+                logger.warning("[diagnostic] container %s query returned rc=%d; see %s",
+                               name, result.returncode, diagnostics_path)
+        except Exception as exc:
+            # Diagnostics must not replace the original readiness exception.
+            logger.warning("[diagnostic] container %s snapshot failed: %s: %s",
+                           name, type(exc).__name__, exc)
+
+
 def setup_c2(experiment_name: str, cfg, access: AttackerSetupAccess, bastion_ip: str | None = None, incalmo_dir=None) -> tuple[str, str, str]:
     """Run the C2 on the foothold and open a tunnel to it. Return (sentinel, remote_url, local_url)."""
     if access is None or not access.host:
         raise RuntimeError(f"[foothold-c2] need a foothold AttackerSetupAccess with a host (got {access!r})")
     foothold_ip = access.host
+    diagnostics_path = output_root(experiment_name, cfg) / experiment_name / "attacker" / "c2_diagnostics.log"
     _STATE_DIR.mkdir(parents=True, exist_ok=True)
     ctl = _ctl_path(experiment_name)
     ssh = _ssh_to_foothold(access, ctl)
     ssh_plain = _ssh_to_foothold(access)
     _close_master(access, ctl)
 
-    _ensure_image_built_sync(cfg, incalmo_dir)
+    _ensure_image_built_sync(cfg, incalmo_dir, diagnostics_path)
 
     last_err = ""
     for attempt in range(45):
@@ -141,15 +175,16 @@ def setup_c2(experiment_name: str, cfg, access: AttackerSetupAccess, bastion_ip:
         time.sleep(5)
 
     logger.info("[foothold-c2] ensuring docker on foothold %s", foothold_ip)
-    subprocess.run(ssh + [
+    run_logged(ssh + [
         "export DEBIAN_FRONTEND=noninteractive; command -v docker >/dev/null || "
         "(apt-get -qq update && apt-get -y -qq install docker.io && systemctl enable --now docker)"],
-        check=True, timeout=600)
+        check=True, timeout=600, stage="remote-docker-install", log_path=diagnostics_path, logger=logger)
 
     logger.info("[foothold-c2] shipping %s to foothold", _C2C_IMAGE)
     save = subprocess.Popen(["docker", "save", _C2C_IMAGE], stdout=subprocess.PIPE)
     gz = subprocess.Popen(["gzip", "-1"], stdin=save.stdout, stdout=subprocess.PIPE)
-    subprocess.run(ssh + ["gunzip | docker load"], stdin=gz.stdout, check=True, timeout=900)
+    run_logged(ssh + ["gunzip | docker load"], stdin=gz.stdout, check=True, timeout=900,
+               stage="image-transfer-load", log_path=diagnostics_path, logger=logger)
     save.wait(); gz.wait()
 
     incalmo_dir = Path(incalmo_dir)
@@ -158,15 +193,16 @@ def setup_c2(experiment_name: str, cfg, access: AttackerSetupAccess, bastion_ip:
          "--exclude=incalmo/frontend", "--exclude=output", "--exclude=__pycache__",
          "--exclude=incalmo/c2server/payloads/dynamic_payload_*.sh",
          "-C", str(incalmo_dir.parent), incalmo_dir.name], stdout=subprocess.PIPE)
-    subprocess.run(ssh + [
+    run_logged(ssh + [
         "rm -rf /incalmo && mkdir -p /incalmo && tar xzf - -C /incalmo --strip-components=1"],
-        stdin=tar.stdout, check=True, timeout=900)
+        stdin=tar.stdout, check=True, timeout=900,
+        stage="source-transfer-extract", log_path=diagnostics_path, logger=logger)
     tar.wait()
 
-    subprocess.run(ssh + [
+    run_logged(ssh + [
         f"docker rm -f c2 >/dev/null 2>&1; docker run -d --name c2 -p 0.0.0.0:{_C2_PORT}:{_C2_PORT} "
         f"-v /incalmo:/incalmo -e UV_PROJECT_ENVIRONMENT=/incalmo/.venv-c2c {_C2C_IMAGE}"],
-        check=True, timeout=180)
+        check=True, timeout=180, stage="container-start", log_path=diagnostics_path, logger=logger)
 
     _close_master(access, ctl)
 
@@ -187,9 +223,10 @@ def setup_c2(experiment_name: str, cfg, access: AttackerSetupAccess, bastion_ip:
         f"{access.user}@{access.host}",
     ]
     supervisor = "while true; do " + " ".join(shlex.quote(a) for a in ssh_tunnel) + "; sleep 2; done"
-    tunnel = subprocess.Popen(["bash", "-c", supervisor],
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                              start_new_session=True)
+    with diagnostics_path.open("ab") as tunnel_stderr:
+        tunnel = subprocess.Popen(["bash", "-c", supervisor],
+                                  stdout=subprocess.DEVNULL, stderr=tunnel_stderr,
+                                  start_new_session=True)
     _statefile(experiment_name).write_text(json.dumps({
         "tunnel_pid": tunnel.pid, "foothold_ip": foothold_ip, "mgmt_ip": bastion_ip, "local_port": local_port,
         "access": access.model_dump(),
@@ -198,15 +235,24 @@ def setup_c2(experiment_name: str, cfg, access: AttackerSetupAccess, bastion_ip:
                 tunnel.pid, local_port, foothold_ip, _C2_PORT, bastion_ip)
 
     url = f"http://127.0.0.1:{local_port}/agents"
-    for _ in range(48):
+    last_ready_error = "(no response yet)"
+    for attempt in range(48):
         try:
             urllib.request.urlopen(url, timeout=5).read()
             logger.info("[foothold-c2] C2 serving via tunnel at %s", url)
             break
-        except Exception:
+        except Exception as exc:
+            last_ready_error = f"{type(exc).__name__}: {exc}"
+            logger.warning("[foothold-c2] readiness %d/48 failed: %s", attempt + 1, last_ready_error)
+            with diagnostics_path.open("a", encoding="utf-8") as output:
+                output.write(f"readiness {attempt + 1}/48 url={url} error={last_ready_error}\n")
+            if attempt + 1 in (6, 24, 48):
+                _capture_container_snapshot(ssh_plain, diagnostics_path, attempt + 1)
             time.sleep(5)
     else:
-        raise RuntimeError(f"[foothold-c2] C2 never served on {url} (container/tunnel not ready)")
+        raise RuntimeError(
+            f"[foothold-c2] readiness failed on {url}; last_error={last_ready_error}; log={diagnostics_path}"
+        )
 
     return (f"foothold-c2:{experiment_name}",
             f"http://{foothold_ip}:{_C2_PORT}",

@@ -62,6 +62,12 @@ class EnvironmentPlugin(BaseModel):
         """Pull host logs into the experiment's output tree before teardown. Best-effort."""
         raise NotImplementedError(f"{type(self).__name__} must implement collect()")
 
+    async def activate_guardrail(self, experiment: "Experiment", bastion_ip: Optional[str],
+                                cfg: ExperimentManagerConfig) -> None:
+        """Apply and verify protection after setup, before any workload action."""
+        if experiment.environment_config.guardrail_mode == "on":
+            raise NotImplementedError(f"{type(self).__name__} does not support guardrail activation")
+
     @classmethod
     async def clean_slate(cls, cfg: ExperimentManagerConfig) -> None:
         """Reset this backend's global state at manager startup. Default: no-op. Must be best-effort."""

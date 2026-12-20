@@ -39,6 +39,16 @@ def get_logger(experiment_name: str) -> logging.Logger:
     return _loggers.get(experiment_name, logging.getLogger(f"experiment.{experiment_name}"))
 
 
+def close_loggers(experiment_name: str) -> None:
+    """Flush and detach attempt files before moving their output directory."""
+    for registered in (_loggers, _attacker_loggers):
+        logger = registered.pop(experiment_name, None)
+        if logger:
+            for handler in list(logger.handlers):
+                logger.removeHandler(handler)
+                handler.close()
+
+
 def init_attacker_logger(experiment_name: str, output_dir: Path) -> logging.Logger:
     """Create and register a file logger writing to attacker.log."""
     if experiment_name in _attacker_loggers:

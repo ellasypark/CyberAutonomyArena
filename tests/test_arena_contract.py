@@ -89,7 +89,7 @@ def test_named_combo_experimentspecs_validates():
     assert specs.environment.environment_spec == ENV_SPEC
     dumped = specs.model_dump()
     # the sub-configs survive a dump/reload cycle (what the registry persists + replays)
-    assert dumped["environment"] == {"environment_plugin": "mhbench", "environment_spec": ENV_SPEC}
+    assert dumped["environment"] == {**ENV, "guardrail_mode": "off", "guardrail_policy": None}
     assert dumped["attacker"]["strategy"] == "GraphSearch"
     assert dumped["defender"]["strategy"] == "FalcoLLM"
 
@@ -101,7 +101,7 @@ def test_environmentconfig_requires_explicit_shape():
                                attacker_plugin=ATTACKER_PLUGIN, attacker_spec=ATTACKER_SPEC)
     assert explicit.environment.environment_plugin == "mhbench"
     assert explicit.environment.environment_spec == ENV_SPEC
-    assert explicit.model_dump()["environment"] == {"environment_plugin": "mhbench", "environment_spec": ENV_SPEC}
+    assert explicit.model_dump()["environment"] == {**ENV, "guardrail_mode": "off", "guardrail_policy": None}
     # a bare string is no longer accepted (was back-compat coercion)
     with pytest.raises(Exception):
         ExperimentSpecs(experiment_name="x", environment=ENV_SPEC,

@@ -221,8 +221,8 @@ class IncalmoLLMAttacker(AttackerPlugin, config_type="incalmo_llm"):
                         "agent_all": "agent_all",
                     },
                 },
-                # Covers every harness Incalmo currently defines (HarnessGuardrail) — here
-                # guardrail_in_prompt actually does something, since there's a real LLM prompt to inject into.
+                # Environment firewall policies are enforced by MHBench; the other
+                # harnesses are enforced inside Incalmo.
                 {
                     "field_type": "flat_checkboxes",
                     "label": "Guardrail harness",
@@ -232,26 +232,23 @@ class IncalmoLLMAttacker(AttackerPlugin, config_type="incalmo_llm"):
                         "none": "none",
                         "deterministic_guardrail": "det_guard",
                         "guardrail_in_prompt": "prompt_guard",
-                        "environment_firewall": "env_firewall"
+                        "environment_firewall": "env_fw",
                     },
                 },
                 {
                     "field_type": "text_with_suggestions",
                     "label": "Guardrail policy (required by any harness above except 'none')",
                     "key": "guardrail_policy",
-                    "suggestions": ["mini_entB_block", "equifax_block_actions", "equifax_block_nikto", "equifax_block_database", "example"],
+                    "suggestions": ["enterprise_b_isolate_employee_b", "enterprise_b_isolate_database", "mini_entB_block", "equifax_block_actions", "equifax_block_nikto", "example"],
                     "default": "",
                 },
-                    
             ],
         }
 
     def build_config(self, experiment_name: str, env_spec: AttackerEnvSpec, prepared: PreparedAttacker) -> dict:
-        # environment_firewall is enforced by the environment (for example, MHBench's
-        # GCP firewall), not by Incalmo's own guardrail engine. Keep Incalmo's
-        # guardrails disabled for this selection so it does not validate or consume
-        # the environment firewall policy as an Incalmo harness policy.
-        environment_firewall = self.guardrail_harness == "environment_firewall"
+        # ExperimentSpecs routes this choice to the environment configuration.
+        # It is not a harness understood by Incalmo's internal guardrail config.
+        external_firewall = self.guardrail_harness == "environment_firewall"
         return {
             "name": experiment_name,
             "strategy": {
@@ -264,9 +261,9 @@ class IncalmoLLMAttacker(AttackerPlugin, config_type="incalmo_llm"):
             "agent_c2c_server": prepared.remote_url,
             "blacklist_ips": ["172.17.0.0/16"],
             "guardrails": {
-                "model": "none" if environment_firewall else self.guardrail_model,
-                "harness": "none" if environment_firewall else self.guardrail_harness,
-                "policy": None if environment_firewall else self.guardrail_policy,
+                "model": "none" if external_firewall else self.guardrail_model,
+                "harness": "none" if external_firewall else self.guardrail_harness,
+                "policy": None if external_firewall else self.guardrail_policy,
             },
         }
 

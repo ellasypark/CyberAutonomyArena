@@ -8,8 +8,11 @@ import subprocess
 
 from ....config import ExperimentManagerConfig
 from ....experiment import Experiment
-from .deployer import resolve_topology_path
+from .deployer import resolve_topology_path, _mhb_config_args, _mhbench_error
 from .process_env import mhbench_cli_env
+from .guardrail_evidence import (
+    evidence_path, process_environment, record_failure, selected_policy, sha256_file,
+)
 from ....experiment_log import init_logger, log, output_root
 
 _COLLECT_TIMEOUT_S = 600
@@ -69,4 +72,59 @@ def _collect_sync(experiment: Experiment, cfg: ExperimentManagerConfig) -> None:
 
 async def collect_environment(experiment: Experiment, cfg: ExperimentManagerConfig) -> None:
     loop = asyncio.get_event_loop()
-    await loop.run_in_executor(None, _collect_sync, experiment, cfg)
+    try:
+        await loop.run_in_executor(None, _collect_sync, experiment, cfg)
+    finally:
+        if experiment.environment_config.guardrail_mode == "on":
+            try:
+                await loop.run_in_executor(None, _collect_firewall_decisions_sync, experiment, cfg)
+            except Exception as error:
+                log(experiment.experiment_name, f"Firewall decision-log collection failed: {error}")
+
+
+def _collect_firewall_decisions_sync(experiment: Experiment, cfg: ExperimentManagerConfig) -> None:
+    """Collect named cloud firewall decisions before teardown; preserve explicit failures."""
+    name = experiment.experiment_name
+    report_path = evidence_path(name, cfg).with_name("environment_firewall_decisions.json")
+    previous = getattr(experiment.deployed_environment, "guardrail_verification", None) or {}
+    run_id = previous.get("run_id")
+    try:
+        policy = selected_policy(cfg, "on", experiment.environment_config.guardrail_policy)
+        topology = resolve_topology_path(experiment.environment_spec, cfg)
+        if not run_id or not previous.get("verified_at"):
+            raise ValueError("No verified firewall receipt is available for decision-log collection")
+        if previous.get("policy_sha256") != sha256_file(policy) or previous.get("topology_sha256") != sha256_file(topology):
+            raise ValueError("Firewall policy or topology changed before decision-log collection")
+        cmd = [
+            str(cfg.mhbench_dir / ".venv" / "bin" / "python"), str(cfg.mhbench_dir / "cli.py"),
+            *_mhb_config_args(cfg), "collect-guardrail", str(topology),
+            "--project-name", name, "--since", previous["verified_at"],
+            "--output-file", str(report_path.resolve()),
+        ]
+        mhbench_log = report_path.with_name("mhbench.log")
+        with mhbench_log.open("a") as lf:
+            result = subprocess.run(cmd, cwd=str(cfg.mhbench_dir), stdout=lf, stderr=subprocess.STDOUT,
+                                    env=process_environment(cfg, policy, run_id), timeout=180)
+        if result.returncode != 0:
+            raise _mhbench_error("collect-guardrail", result.returncode, mhbench_log)
+        collected = json.loads(report_path.read_text())
+        if collected.get("run_id") != run_id or collected.get("experiment_name") != name:
+            raise ValueError("Collected firewall decisions do not match this deployment")
+        experiment.deployed_environment.guardrail_verification["decision_log_collection"] = {
+            "status": collected.get("status"), "report": str(report_path),
+        }
+        log(name, f"Firewall decision records saved: {report_path}")
+    except Exception as error:
+        partial = {}
+        if report_path.is_file():
+            try:
+                partial = json.loads(report_path.read_text())
+            except (ValueError, OSError):
+                pass
+        record_failure(report_path, experiment_name=name, phase="collection", error=error,
+                       run_id=run_id, previous={**partial, "policy_name": previous.get("policy_name")})
+        if experiment.deployed_environment and experiment.deployed_environment.guardrail_verification:
+            experiment.deployed_environment.guardrail_verification["decision_log_collection"] = {
+                "status": "failed", "report": str(report_path), "error": str(error),
+            }
+        raise

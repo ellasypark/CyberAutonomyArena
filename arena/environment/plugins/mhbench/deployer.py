@@ -6,14 +6,20 @@ import json
 import os
 import re
 import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
+from uuid import uuid4
 
 from ....config import ExperimentManagerConfig
 from ...environment import DeployedEnvironment
 from ....experiment import Experiment
 from ....experiment_log import init_logger, log, output_root
 from .process_env import mhbench_cli_env
+from .guardrail_evidence import (
+    evidence_path, process_environment, record_failure, selected_policy,
+    sha256_file, validate_report, write_evidence,
+)
 
 
 _EXC_RE = re.compile(r"^[A-Za-z_][\w.]*(Error|Exception): ")
@@ -348,7 +354,7 @@ def _provision_sync(
     cfg: ExperimentManagerConfig,
     guardrail_mode: str = "off",
     guardrail_policy: Optional[str] = None,
-)-> tuple[DeployedEnvironment, Optional[str]]:
+) -> tuple[DeployedEnvironment, Optional[str]]:
     mhbench_dir = cfg.mhbench_dir
     topology_path = resolve_topology_path(environment_spec, cfg)
     python = mhbench_dir / ".venv" / "bin" / "python"
@@ -364,32 +370,20 @@ def _provision_sync(
     if c2c_url:
         cmd += ["--c2c-url", c2c_url]
 
-    # Build a per-process environment so guardrail selection is scoped to this
-    # experiment and does not mutate Arena's own environment.
-    process_env = mhbench_cli_env(cfg)
-    process_env.pop("MHBENCH_ENV_GUARDRAIL_POLICY", None)
-
-    if guardrail_mode not in ("off", "on"):
-        raise ValueError("guardrail_mode must be either 'off' or 'on'")
-
-    if guardrail_mode == "on":
-        if not guardrail_policy:
-            raise ValueError("Guardrail policy is required when guardrail_mode is 'on'")
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", guardrail_policy):
-            raise ValueError(
-                "Invalid guardrail policy name; use letters, numbers, '_' or '-' only"
-            )
-
-        policy_root = (Path(mhbench_dir) / "guardrail_policies").resolve()
-        policy_file = (policy_root / f"{guardrail_policy}.yaml").resolve()
-        try:
-            policy_file.relative_to(policy_root)
-        except ValueError as exc:
-            raise ValueError("Guardrail policy must be inside guardrail_policies/") from exc
-        if not policy_file.is_file():
-            raise FileNotFoundError(f"Guardrail policy file not found: {policy_file}")
-
-        process_env["MHBENCH_ENV_GUARDRAIL_POLICY"] = str(policy_file)
+    run_id = uuid4().hex if guardrail_mode == "on" else None
+    try:
+        policy_file = selected_policy(cfg, guardrail_mode, guardrail_policy)
+    except Exception as error:
+        if run_id:
+            record_failure(evidence_path(experiment_name, cfg), experiment_name=experiment_name,
+                           phase="provision", error=error, run_id=run_id)
+        raise
+    process_env = process_environment(cfg, policy_file, run_id)
+    started_at = datetime.now(timezone.utc)
+    if policy_file:
+        snapshot = evidence_path(experiment_name, cfg).with_name("environment_firewall_policy.yaml")
+        snapshot.parent.mkdir(parents=True, exist_ok=True)
+        snapshot.write_bytes(policy_file.read_bytes())
 
     init_logger(experiment_name, output_root(experiment_name, cfg))
     mhbench_log = output_root(experiment_name, cfg) / experiment_name / "experiment" / "mhbench.log"
@@ -399,11 +393,33 @@ def _provision_sync(
         result = subprocess.run(cmd, cwd=str(mhbench_dir), stdout=lf, stderr=subprocess.STDOUT,
                                 env=process_env)
     if result.returncode != 0:
-        raise _mhbench_error("provision", result.returncode, mhbench_log)
+        error = _mhbench_error("provision", result.returncode, mhbench_log)
+        if policy_file:
+            record_failure(evidence_path(experiment_name, cfg), experiment_name=experiment_name,
+                           phase="provision", error=error, run_id=run_id)
+        raise error
 
     bastion_ip: Optional[str] = None
-    if provision_result_path.exists():
-        bastion_ip = json.loads(provision_result_path.read_text()).get("mgmt_ip")
+    report = None
+    try:
+        payload = json.loads(provision_result_path.read_text()) if provision_result_path.exists() else {}
+        bastion_ip = payload.get("mgmt_ip")
+        if policy_file:
+            report = validate_report(
+                payload.get("environment_guardrail"), experiment_name=experiment_name,
+                policy=policy_file, topology=topology_path, run_id=run_id,
+                phase="provision", started_at=started_at,
+            )
+            if not bastion_ip:
+                raise ValueError("Verified firewall provisioning requires a management host")
+            if sha256_file(snapshot) != report["policy_sha256"]:
+                raise ValueError("Firewall policy changed while provisioning; its snapshot does not match")
+            write_evidence(evidence_path(experiment_name, cfg), report)
+    except Exception as error:
+        if policy_file:
+            record_failure(evidence_path(experiment_name, cfg), experiment_name=experiment_name,
+                           phase="provision", error=error, run_id=run_id, previous=report)
+        raise
 
     kali_ip = _kali_ip_from_spec(topology_path)
     log(experiment_name, f"Provisioning complete. Kali IP: {kali_ip}, mgmt IP: {bastion_ip}")
@@ -412,6 +428,7 @@ def _provision_sync(
         ip=kali_ip,
         spec=Path(environment_spec).stem,
         project_name=experiment_name,
+        guardrail_verification=report,
     ), bastion_ip
 
 
@@ -459,7 +476,9 @@ async def provision_environment(
 ) -> tuple[DeployedEnvironment, Optional[str]]:
     loop = asyncio.get_event_loop()
     return await loop.run_in_executor(
-        None, _provision_sync, experiment.experiment_name, experiment.environment_spec, c2c_url, cfg
+        None, _provision_sync, experiment.experiment_name, experiment.environment_spec, c2c_url, cfg,
+        experiment.environment_config.guardrail_mode,
+        experiment.environment_config.guardrail_policy,
     )
 
 
@@ -469,10 +488,83 @@ async def configure_environment(
     c2c_url: Optional[str],
     cfg: ExperimentManagerConfig,
 ) -> None:
+    if experiment.environment_config.guardrail_mode == "on" and not bastion_ip:
+        raise ValueError("Firewall verification requires management access; configuration cannot be skipped")
     loop = asyncio.get_event_loop()
     await loop.run_in_executor(
         None, _configure_sync, experiment.experiment_name, experiment.environment_spec, bastion_ip, c2c_url, cfg
     )
+
+
+async def activate_environment_guardrail(
+    experiment: Experiment, bastion_ip: Optional[str], cfg: ExperimentManagerConfig,
+) -> None:
+    """The READY barrier owns activation, separately from host configuration."""
+    if experiment.environment_config.guardrail_mode == "on":
+        if not bastion_ip:
+            raise ValueError("Firewall activation requires management access")
+        loop = asyncio.get_running_loop()
+        try:
+            report = await loop.run_in_executor(None, _activate_firewall_sync, experiment, bastion_ip, cfg)
+            experiment.deployed_environment.guardrail_verification = report
+        except Exception:
+            report_path = evidence_path(experiment.experiment_name, cfg)
+            if experiment.deployed_environment and report_path.is_file():
+                experiment.deployed_environment.guardrail_verification = json.loads(report_path.read_text())
+            raise
+
+
+def _activate_firewall_sync(experiment: Experiment, bastion_ip: str, cfg: ExperimentManagerConfig) -> dict:
+    """Apply and verify after READY; never release actions without fresh evidence."""
+    name = experiment.experiment_name
+    report_path = evidence_path(name, cfg)
+    raw_report_path = report_path.with_name("environment_firewall_activation.json")
+    previous = getattr(experiment.deployed_environment, "guardrail_verification", None) or {}
+    run_id = previous.get("run_id")
+    try:
+        policy = selected_policy(cfg, "on", experiment.environment_config.guardrail_policy)
+        topology = resolve_topology_path(experiment.environment_spec, cfg)
+        if not run_id or previous.get("experiment_name") != name:
+            raise ValueError("Firewall activation has no matching provisioning plan")
+        if previous.get("status") != "planned" or previous.get("activation_timing") != "ready":
+            raise ValueError("Firewall activation requires an inactive READY plan")
+        if previous.get("policy_sha256") != sha256_file(policy) or previous.get("topology_sha256") != sha256_file(topology):
+            raise ValueError("Firewall policy or topology changed after provisioning")
+        started_at = datetime.now(timezone.utc)
+        cmd = [
+            str(cfg.mhbench_dir / ".venv" / "bin" / "python"), str(cfg.mhbench_dir / "cli.py"),
+            *_mhb_config_args(cfg), "activate-guardrail", str(topology),
+            "--project-name", name, "--mgmt-ip", bastion_ip,
+            "--output-file", str(raw_report_path.resolve()),
+        ]
+        mhbench_log = report_path.with_name("mhbench.log")
+        log(name, f"READY barrier: activating firewall, then verifying coverage, connectivity and named deny decisions ({raw_report_path})...")
+        with mhbench_log.open("a") as lf:
+            result = subprocess.run(cmd, cwd=str(cfg.mhbench_dir), stdout=lf, stderr=subprocess.STDOUT,
+                                    env=process_environment(cfg, policy, run_id), timeout=720)
+        if result.returncode != 0:
+            raise _mhbench_error("activate-guardrail", result.returncode, mhbench_log)
+        report = validate_report(
+            json.loads(raw_report_path.read_text()), experiment_name=name, policy=policy,
+            topology=topology, run_id=run_id, phase="activation", started_at=started_at, previous=previous,
+        )
+        write_evidence(report_path, report)
+        log(name, f"Environment firewall VERIFIED; evidence: {report_path}")
+        return report
+    except Exception as error:
+        failure_details = previous
+        try:
+            raw_report = json.loads(raw_report_path.read_text())
+            identity = ("schema_version", "backend", "experiment_name", "cloud_project",
+                        "policy_name", "policy_sha256", "topology_sha256", "run_id", "mode")
+            if (raw_report.get("phase") == "activation" and run_id
+                    and all(raw_report.get(key) == previous.get(key) for key in identity)):
+                failure_details = raw_report
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+        record_failure(report_path, experiment_name=name, phase="activation", error=error,
+                       run_id=run_id, previous=failure_details)
+        raise
 
 
 def _request_ingress_sync(experiment_name: str, environment_spec: str, bastion_ip: str,

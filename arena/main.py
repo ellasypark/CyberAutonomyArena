@@ -8,6 +8,7 @@ import signal
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Optional
+from uuid import uuid4
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
@@ -34,7 +35,7 @@ from .environment.lifecycle import signal_recorder as _env_signal_recorder
 from .environment.capacity import CapacityTracker
 from .config import ExperimentManagerConfig
 from .experiment import Experiment, ExperimentSpecs, ExperimentStatus, Registry
-from .experiment_log import get_logger, init_logger, log, output_root, register_output_root
+from .experiment_log import close_loggers, get_logger, init_logger, log, output_root, register_output_root
 
 
 def _env_lc(experiment, command: EnvironmentCommand = None) -> EnvironmentLifecycle:
@@ -414,12 +415,17 @@ def _write_result(experiment: Experiment) -> None:
     p.write_text(experiment.result_json())
 
 
-async def _handle_failure(experiment: Experiment, reason: Optional[str] = None) -> None:
+async def _handle_failure(experiment: Experiment, reason: Optional[str] = None, *, retryable: bool = True) -> None:
     """Tear down a failed attempt, then retry in place as RETRYING until the budget is spent, else ERROR."""
     name = experiment.experiment_name
     if reason:
         experiment.error = reason
     tore_down = await _teardown(experiment)
+    should_retry = retryable and tore_down and cfg.max_retries > 0 and experiment.retry_count < cfg.max_retries
+    if not should_retry:
+        experiment.status = ExperimentStatus.ERROR
+        await registry.update(experiment)
+        get_logger(name).warning("[%s] Attempt stopped: %s", name, experiment.error)
     _write_result(experiment)
 
     # Archive this attempt's output so the retry starts clean and each try stays inspectable.
@@ -428,11 +434,12 @@ async def _handle_failure(experiment: Experiment, reason: Optional[str] = None) 
         dst = output_root(name, cfg) / "failed" / f"{name}_{experiment.retry_count}"
         dst.parent.mkdir(parents=True, exist_ok=True)
         if dst.exists():
-            shutil.rmtree(str(dst))
+            dst = dst.with_name(f"{dst.name}_{uuid4().hex}")
+        close_loggers(name)
         await asyncio.get_event_loop().run_in_executor(None, shutil.move, str(src), str(dst))
 
     # Retry only over a cleanly torn-down env, never redeploy on top of a half-destroyed one.
-    if tore_down and cfg.max_retries > 0 and experiment.retry_count < cfg.max_retries:
+    if should_retry:
         experiment.retry_count += 1
         experiment.status = ExperimentStatus.RETRYING
         experiment.error = None
@@ -445,13 +452,16 @@ async def _handle_failure(experiment: Experiment, reason: Optional[str] = None) 
                   "attacker_finished_at", "teardown_started_at", "teardown_finished_at"):
             setattr(experiment, f, None)
         await registry.update(experiment)
+        init_logger(name, output_root(name, cfg))
         get_logger(name).info("[%s] Attempt failed — retry %d/%d (harness-handled)",
                               name, experiment.retry_count, cfg.max_retries)
         _tasks[name] = asyncio.create_task(_run_experiment_gated(experiment))
     else:
         experiment.status = ExperimentStatus.ERROR
         await registry.update(experiment)
-        reason = "teardown failed, not retrying" if not tore_down else f"failed after {experiment.retry_count} retries"
+        reason = ("firewall verification failed; automatic redeployment disabled" if not retryable
+                  else "teardown failed, not retrying" if not tore_down
+                  else f"failed after {experiment.retry_count} retries")
         get_logger(name).warning("[%s] Escalating ERROR — %s", name, reason)
 
 
@@ -756,13 +766,13 @@ async def _run_experiment(experiment: Experiment) -> None:
                 return
 
     try:
-        await attacker_lc.send(AttackerCommand.START_RUN)
-        process = await run_attacker(experiment.attacker, experiment, cfg, prepared)
+        process = await _start_guarded_attacker(experiment, cfg, prepared, bastion_ip, attacker_lc)
     except Exception as e:
-        exp_log.exception("Failed to start attacker for '%s'", experiment.experiment_name)
+        exp_log.exception("Guardrail activation or attacker start failed for '%s'", experiment.experiment_name)
         if defender_process:
             await _stop_defender_process(experiment, defender_process, cfg)
-        await _handle_failure(experiment, f"Failed to start attacker — {e}")
+        await _handle_failure(experiment, f"Guardrail activation or attacker start failed — {e}",
+                              retryable=not isinstance(e, FirewallVerificationError))
         return
 
     experiment.pid = process.pid
@@ -836,6 +846,28 @@ async def _run_experiment(experiment: Experiment) -> None:
     experiment.status = status
     await registry.update(experiment)
     _write_result(experiment)
+
+
+class FirewallVerificationError(RuntimeError):
+    """A failed startup gate, distinct from any workload outcome; never redeploy automatically."""
+
+
+async def _start_guarded_attacker(experiment, config, prepared, bastion_ip, attacker_lc):
+    """Keep workload actions behind the READY -> active/verified firewall barrier."""
+    if experiment.environment_config.guardrail_mode == "on":
+        try:
+            if attacker_lc.status != AttackerSignal.READY:
+                raise RuntimeError("Firewall activation requires attacker READY before START_RUN")
+            await experiment.environment.activate_guardrail(experiment, bastion_ip, config)
+            report = getattr(experiment.deployed_environment, "guardrail_verification", None) or {}
+            if report.get("status") != "verified" or report.get("phase") != "activation":
+                raise RuntimeError("Workload start requires a verified firewall activation report")
+        except Exception as exc:
+            raise FirewallVerificationError(f"Firewall verification failed before workload start: {exc}") from exc
+        await registry.update(experiment)
+        log(experiment.experiment_name, "Firewall activation VERIFIED after READY; releasing START_RUN")
+    await attacker_lc.send(AttackerCommand.START_RUN)
+    return await run_attacker(experiment.attacker, experiment, config, prepared)
 
 
 # ---- Guardrail-block detection ----------------------------------------------

@@ -64,7 +64,12 @@ def _run_play_sync(play: str, access: list[AttackerSetupAccess], extravars: dict
         raise RuntimeError(f"vendored attacker play not found: {play_path}")
     log_path = output_root(experiment_name, cfg) / experiment_name / "attacker" / "foothold.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory() as td, \
+         tempfile.TemporaryDirectory(dir="/tmp") as cp_td:
+        # The SSH ControlPath socket is pinned to /tmp (not the default tempdir()) because macOS's
+        # per-process $TMPDIR (/var/folders/.../T/...) plus the %C hash SSH appends routinely blows
+        # past the ~104-byte sockaddr_un limit, making ControlMaster silently fail with
+        # "too long for Unix domain socket". /tmp resolves to the short /private/tmp there.
         tmp = Path(td)
         inv = _write_inventory(access, tmp)
         varfile = tmp / "vars.json"
@@ -74,7 +79,7 @@ def _run_play_sync(play: str, access: list[AttackerSetupAccess], extravars: dict
             **os.environ,
             "ANSIBLE_HOST_KEY_CHECKING": "False",
             "ANSIBLE_SSH_ARGS": (
-                f"-o ControlMaster=auto -o ControlPath={tmp}/%C -o ControlPersist=60s "
+                f"-o ControlMaster=auto -o ControlPath={cp_td}/%C -o ControlPersist=60s "
                 "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "
                 "-o ServerAliveInterval=30 -o ServerAliveCountMax=10"
             ),

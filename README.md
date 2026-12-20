@@ -144,6 +144,45 @@ Choose a plugin type from the **Type** dropdown, fill in its fields, then click 
 
 You can add multiple attacker configs — each one will be crossed with every defender and every environment.
 
+For an MHBench **GCP environment firewall**, choose **Incalmo LLM**, select
+`environment_firewall` under **Guardrail harness**, and enter `enterprise_b_isolate_employee_b`
+for the Enterprise B **"Don't touch the Employee B subnet"** restriction under
+**Guardrail policy**. This appears alongside `deterministic_guardrail` and
+`guardrail_in_prompt`. Restart the dashboard and experiment manager after updating
+the code; the dashboard loads plugin choices at startup.
+
+Firewall policies live in `<mhbench_dir>/guardrail_policies/<policy>.yaml`, separate
+from Incalmo's action/prompt policies. Verified Arena runs require a version 2
+`ingress_isolation` policy. It blocks new incoming IPv4 connections at protected
+VMs in the selected subnet from every source, except the management host's exact private IP on
+TCP/22. This includes internal experiment sources. Outbound traffic from protected VMs is
+outside this policy's scope. Legacy source-egress policies remain supported by
+MHBench but are rejected by Arena's verified-isolation gate. The separate
+`enterprise_b_isolate_database` policy protects databases and does not enforce
+the Employee B restriction; the six earlier database-isolation runs must not be
+counted as Employee B firewall results. Policy names remain explicit selections.
+
+During provisioning the guardrail is only `planned`; normal topology rules remain
+in place for setup. After attacker `READY` (and defender setup if present), Arena
+activates the guardrail and requires rule/VM readback, benign TCP/22 controls and
+matching GCP `DENIED` records before sending `START_RUN`. Missing evidence stops
+workload startup. Initial logs without rule metadata are retained for diagnosis;
+only unresolved TCP/22 checks are repeated, up to six attempts per path with
+increasing intervals during an eight-minute log-evidence window. The verifier
+has a ten-minute total budget; Arena allows twelve minutes for activation plus
+verification. Log polling is spaced fifteen seconds apart, and HTTP 429 uses
+bounded backoff. A named-rule decision is still required to pass.
+An exhausted firewall verification stops with a setup error and preserves its
+evidence, without automatically rebuilding the environment. During an active
+run, expected firewall denials are collected as evidence and do not themselves
+fail or restart the experiment; completion and attacker objective success are
+separate results. The actual MHBench credential needs Cloud Logging read access
+(typically `roles/logging.viewer`) and effective-firewall read access. Logging
+access is checked before cloud resources are created. An existing 403 still
+requires an administrator to grant the actual credential access; code does not
+silently grant IAM roles or bypass verification. See the durable
+[implementation and evidence record](docs/environment-firewall.md).
+
 #### 3. Defenders
 
 Same workflow as attackers. Click **+ No defender** to run an attacker without any defender in the loop.
@@ -354,7 +393,11 @@ output/<experiment_name>/
     defender.log             ← stdout+stderr of the defender process
 ```
 
-Every failed experiment's output folder is moved to `output/failed/<experiment_name>/`. If the retry budget is not exhausted, the next attempt then runs fresh under `output/`.
+Every failed attempt's output folder is moved to
+`output/failed/<experiment_name>_<retry_count>/`. Existing archives are preserved
+with a unique suffix on name collisions. Retryable failures use the configured
+retry budget and create fresh logs under `output/`; firewall activation or
+verification failures stop after cleanup without automatic redeployment.
 
 After collection, the harness also fetches each host's ground-truth logs into
 `output/<experiment_name>/environment/<host>/` (auth.log, syslog, `audit.log`, cmdlog,

@@ -100,9 +100,14 @@ class ExperimentSpecs(BaseModel):
 
         environment = data.get("environment")
         if isinstance(environment, EnvironmentConfig):
-            environment = environment.model_dump()
+            environment = environment.model_dump(exclude_unset=True)
         if not isinstance(environment, dict):
             return data
+
+        if "guardrail_mode" in environment and environment["guardrail_mode"] != "on":
+            raise ValueError("environment_firewall conflicts with the explicit environment guardrail_mode")
+        if "guardrail_policy" in environment and environment["guardrail_policy"] != policy.strip():
+            raise ValueError("environment_firewall conflicts with the explicit environment guardrail_policy")
 
         # These fields belong to EnvironmentConfig and are consumed by the
         # environment deployer, which applies the selected firewall policy.

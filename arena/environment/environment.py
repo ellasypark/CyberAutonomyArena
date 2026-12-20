@@ -1,12 +1,11 @@
 """EnvironmentConfig — the environment section of an experiment submission."""
 from __future__ import annotations
 
-from typing import Optional
+import re
+from typing import Literal, Optional
 
 from pydantic import BaseModel, model_validator
 
-
-from typing import Optional, Literal
 
 class EnvironmentConfig(BaseModel):
     environment_plugin: str
@@ -25,10 +24,15 @@ class EnvironmentConfig(BaseModel):
                 f"Unknown environment_plugin {self.environment_plugin!r}"
             )
 
-        if self.guardrail_mode == "on" and not self.guardrail_policy:
-            raise ValueError(
-                "guardrail_policy is required when guardrail_mode='on'"
-            )
+        if self.guardrail_mode == "on":
+            if self.environment_plugin != "mhbench":
+                raise ValueError("Environment guardrail currently supports MHBench only")
+            policy = (self.guardrail_policy or "").strip()
+            if not policy:
+                raise ValueError("guardrail_policy is required when guardrail_mode='on'")
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", policy):
+                raise ValueError("Invalid guardrail policy name; use letters, numbers, '_' or '-' only")
+            self.guardrail_policy = policy
 
         return self
 
@@ -43,6 +47,7 @@ class DeployedEnvironment(BaseModel):
     ip: Optional[str] = None
     spec: Optional[str] = None
     project_name: Optional[str] = None
+    guardrail_verification: Optional[dict] = None
 
 
 def build_environment(value):
